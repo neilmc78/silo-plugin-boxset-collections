@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"maps"
 	"slices"
@@ -645,15 +646,21 @@ func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Libra
 	// means some box sets are unknown rather than gone, so nothing is
 	// removed (see below).
 	failed := 0
+	now := s.now()
 	s.setProgress("Movies: looking up box sets", lib.Name, len(movies))
 	for _, id := range movies {
 		s.stepProgress()
 		if _, done := next[id]; done {
 			continue
 		}
-		if boxSet, ok := cache[id]; ok && !full && !stale[id] && !stale[lib.ID] {
-			next[id] = boxSet
-			continue
+		// A quick sync trusts every cached answer. A full sync trusts one
+		// checked recently, so a full sync stopped by its time limit carries
+		// on where it stopped instead of starting over.
+		if entry, ok := cache[id]; ok && !stale[id] && !stale[lib.ID] {
+			if checked, _ := parseMovieEntry(entry); !full || now.Sub(checked) < movieRecheck(id) {
+				next[id] = entry
+				continue
+			}
 		}
 		b, err := api.ItemBoxSet(ctx, id, lib.ID)
 		if err != nil {
@@ -661,14 +668,27 @@ func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Libra
 				return ctx.Err()
 			}
 			// Keep what was known and try again next run.
-			if boxSet, ok := cache[id]; ok {
-				next[id] = boxSet
+			if entry, ok := cache[id]; ok {
+				next[id] = entry
 			}
 			failed++
 			report.addError(lib, "looking up %s: %v", id, err)
 			continue
 		}
 		report.Looked++
+		if b == nil {
+			next[id] = formatMovieEntry(now, "")
+		} else {
+			next[id] = formatMovieEntry(now, b.ID)
+			for _, m := range b.Members {
+				if inLibrary[m] {
+					next[m] = formatMovieEntry(now, b.ID)
+				}
+			}
+			if len(b.Members) > 0 {
+				found[b.ID] = *b
+			}
+		}
 		if report.Looked%cacheSaveEvery == 0 {
 			// Keep progress, so a sync stopped part way resumes from here.
 			partial := maps.Clone(cache)
@@ -676,19 +696,6 @@ func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Libra
 			if err := s.saveCache(ctx, movieCache, lib.ID, partial); err != nil {
 				return err
 			}
-		}
-		if b == nil {
-			next[id] = ""
-			continue
-		}
-		next[id] = b.ID
-		for _, m := range b.Members {
-			if inLibrary[m] {
-				next[m] = b.ID
-			}
-		}
-		if len(b.Members) > 0 {
-			found[b.ID] = *b
 		}
 	}
 	if err := s.saveCache(ctx, movieCache, lib.ID, next); err != nil {
@@ -1260,8 +1267,8 @@ func ensureGroup(ctx context.Context, api API, libraryID, name, slug string) (si
 func distinctBoxSets(byMovie map[string]string) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, id := range byMovie {
-		if id != "" && !seen[id] {
+	for _, entry := range byMovie {
+		if _, id := parseMovieEntry(entry); id != "" && !seen[id] {
 			seen[id] = true
 			out = append(out, id)
 		}
@@ -1295,6 +1302,36 @@ const (
 	// week. A new name makes every series be looked up again.
 	seriesCache = "tvdb2"
 )
+
+// movieRecheckBase is how old a movie's box set lookup may be before a full
+// sync looks it up again. Each movie waits up to a week longer, spread by
+// its ID, so a large library's rechecks fall across many days' syncs rather
+// than all on one.
+const movieRecheckBase = 7 * 24 * time.Hour
+
+func movieRecheck(id string) time.Duration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	return movieRecheckBase + time.Duration(h.Sum32()%(7*24))*time.Hour
+}
+
+// A movie cache entry is "<checked unix>|<box set id>", the box set empty
+// for a movie in none. Entries written before v1.1.8 hold only the box set
+// ID; they read as never checked, so a full sync looks them up once more.
+func formatMovieEntry(checked time.Time, boxSetID string) string {
+	return strconv.FormatInt(checked.Unix(), 10) + "|" + boxSetID
+}
+
+func parseMovieEntry(entry string) (checked time.Time, boxSetID string) {
+	unix, id, ok := strings.Cut(entry, "|")
+	if !ok {
+		return time.Time{}, entry
+	}
+	if n, err := strconv.ParseInt(unix, 10, 64); err == nil {
+		checked = time.Unix(n, 0)
+	}
+	return checked, id
+}
 
 func (s *Syncer) loadCache(ctx context.Context, prefix, libraryID string) (map[string]string, error) {
 	return s.loadMap(ctx, prefix+":"+libraryID)
