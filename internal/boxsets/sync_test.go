@@ -120,6 +120,9 @@ func (f *fakeAPI) ItemBoxSet(ctx context.Context, cid, lib string) (*silo.BoxSet
 	if f.onLookup != nil {
 		f.onLookup(cid)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // as an HTTP request would
+	}
 	f.lookups = append(f.lookups, cid)
 	if err := f.lookupErr[cid]; err != nil {
 		return nil, err
@@ -397,13 +400,51 @@ func TestSyncCachesLookupsAndRechecksStaleMovies(t *testing.T) {
 		t.Fatalf("library refresh lookups %v", api.lookups)
 	}
 
-	// A full run looks every movie up.
+	// A full run trusts lookups from the last week...
 	api.lookups = nil
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.lookups) != 0 {
+		t.Fatalf("full run looked up fresh movies: %v", api.lookups)
+	}
+	// ...and looks up every movie checked more than two weeks ago.
+	later := time.Now().Add(15 * 24 * time.Hour)
+	s.now = func() time.Time { return later }
 	if _, err := s.Sync(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if len(api.lookups) != 2 {
 		t.Fatalf("full run lookups %v", api.lookups)
+	}
+}
+
+// A full sync stopped by its time limit keeps what it looked up, so the next
+// one carries on instead of starting over: on a very large library a full
+// sync would otherwise never finish.
+func TestStoppedFullSyncResumes(t *testing.T) {
+	s, api, _ := setup(t)
+	api.movieBoxSet = map[string]string{}
+	for i := range 450 {
+		api.movieBoxSet[fmt.Sprintf("m%03d", i)] = ""
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	api.onLookup = func(string) {
+		if len(api.lookups) == 299 {
+			cancel()
+		}
+	}
+	if _, err := s.Sync(ctx, true); err == nil {
+		t.Fatal("stopped sync reported success")
+	}
+	api.onLookup = nil
+	api.lookups = nil
+	if _, err := s.Sync(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	// The first sync saved after 200 lookups; the rest are looked up now.
+	if len(api.lookups) != 250 {
+		t.Fatalf("resumed full sync looked up %d movies, want 250", len(api.lookups))
 	}
 }
 
