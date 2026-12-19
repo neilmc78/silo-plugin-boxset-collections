@@ -380,6 +380,12 @@ func statusText(r Report, err error, cfg Config, full bool, start, end time.Time
 	}
 	line("")
 	line("Collections created %d, updated %d, removed %d.", r.Created, r.Updated, r.Removed)
+	for _, c := range r.Changes[:min(len(r.Changes), maxChangesShown)] {
+		line("- %s", c)
+	}
+	if n := len(r.Changes) - maxChangesShown; n > 0 {
+		line("- and %d more", n)
+	}
 	if len(r.Skipped) > 0 {
 		line("")
 		line("Not made because you deleted or excluded them (%d):", len(r.Skipped))
@@ -467,6 +473,10 @@ func payloadID(p *structpb.Struct) string {
 	return ""
 }
 
+// maxChangesShown caps the changed collections a report lists. A first
+// sync creates every collection, and the counts already say how many.
+const maxChangesShown = 50
+
 // Report says what a sync did.
 type Report struct {
 	Libraries int
@@ -494,13 +504,25 @@ type Report struct {
 	Created    int
 	Updated    int
 	Removed    int
-	Errors     []string
+	// Changes name each collection this sync created, updated or removed,
+	// with what changed.
+	Changes []string
+	Errors  []string
+}
+
+// noteChange records one collection the sync created, updated or removed.
+func (r *Report) noteChange(lib Library, what, title string) {
+	r.Changes = append(r.Changes, fmt.Sprintf("%s %s (%s)", what, title, lib.Name))
 }
 
 // Map is the report as a scheduled task's output.
 func (r Report) Map() map[string]any {
 	// The first problems are enough to act on; the count says how many.
 	shown := r.Errors[:min(len(r.Errors), 20)]
+	changes := make([]any, min(len(r.Changes), maxChangesShown))
+	for i := range changes {
+		changes[i] = r.Changes[i]
+	}
 	errs := make([]any, len(shown))
 	for i, e := range shown {
 		errs[i] = e
@@ -510,7 +532,7 @@ func (r Report) Map() map[string]any {
 		"series_libraries": r.SeriesLibraries, "series_looked_up": r.SeriesLooked, "franchises": r.Franchises,
 		"series_without_tvdb_id": r.SeriesWithoutTVDB, "official_lists": r.ListsOfficial,
 		"unofficial_lists": r.ListsUnofficial, "lists_too_small": r.ListsTooSmall, "lists_never_form": r.ListsNeverForm, "near_misses": nearMisses(r.NearMisses),
-		"created": r.Created, "updated": r.Updated, "removed": r.Removed, "errors": errs, "error_count": len(r.Errors),
+		"created": r.Created, "updated": r.Updated, "removed": r.Removed, "changes": changes, "errors": errs, "error_count": len(r.Errors),
 	}
 }
 
@@ -847,6 +869,7 @@ func (s *Syncer) apply(ctx context.Context, api API, lib Library, kind collectio
 				report.addError(lib, "removing excluded %q: %v", c.Title, err)
 			} else {
 				report.Removed++
+				report.noteChange(lib, "removed", c.Title+", excluded")
 				s.forgetCollection(ctx, lib, kind, id, c.ID)
 			}
 			delete(have, id)
@@ -888,6 +911,7 @@ func (s *Syncer) apply(ctx context.Context, api API, lib Library, kind collectio
 		}
 		s.forgetCollection(ctx, lib, kind, strings.TrimPrefix(c.Slug, kind.slugPrefix), c.ID)
 		report.Removed++
+		report.noteChange(lib, "removed", c.Title)
 	}
 	if len(want) == 0 {
 		return nil
@@ -927,29 +951,31 @@ func (s *Syncer) apply(ctx context.Context, api API, lib Library, kind collectio
 				continue
 			}
 			report.Created++
+			report.noteChange(lib, "created", fmt.Sprintf("%s, %d titles", b.Title, len(b.Members)))
 		}
 		if s.state != nil {
 			s.state.set(ownedMap, s.state.owned, ownedKey(lib.ID, kind.slugPrefix+id), c.ID)
 		}
-		marked := false
+		var marked []string
 		if exists && kind.sourceConfig != nil {
 			// Collections made before the marker existed get it now.
 			if want := kind.sourceConfig(id); want != nil && !sameSource(c.SourceConfig, want) {
 				if err := api.SetSourceConfig(ctx, c.ID, want); err != nil {
 					report.addError(lib, "marking %q as a TMDB box set: %v", c.Title, err)
 				} else {
-					marked = true
+					marked = []string{"marked as a box set"}
 				}
 			}
 		}
-		changed, err := s.reconcile(ctx, api, c, b, exists)
-		changed = changed || marked
+		changes, err := s.reconcile(ctx, api, c, b, exists)
+		changes = append(changes, marked...)
 		if err != nil {
 			report.addError(lib, "updating %q: %v", b.Title, err)
 			continue
 		}
-		if exists && changed {
+		if exists && len(changes) > 0 {
 			report.Updated++
+			report.noteChange(lib, "updated", b.Title+": "+strings.Join(changes, ", "))
 		}
 	}
 	return nil
@@ -1066,20 +1092,25 @@ func (r *Report) addError(lib Library, format string, args ...any) {
 // reconcile makes one collection match its box set: title, description,
 // members in collection order, and artwork while it is the box set's (see
 // syncArtwork). It reports whether anything changed.
-func (s *Syncer) reconcile(ctx context.Context, api API, c silo.Collection, b silo.BoxSet, existed bool) (bool, error) {
-	changed := false
+func (s *Syncer) reconcile(ctx context.Context, api API, c silo.Collection, b silo.BoxSet, existed bool) ([]string, error) {
+	var changes []string
 	if existed && (c.Title != b.Title || c.Description != b.Overview) {
 		if err := api.UpdateCollection(ctx, c.ID, b.Title, b.Overview); err != nil {
-			return false, err
+			return nil, err
 		}
-		changed = true
+		switch {
+		case c.Title != b.Title:
+			changes = append(changes, fmt.Sprintf("renamed from %s", c.Title))
+		default:
+			changes = append(changes, "description")
+		}
 	}
 
 	current := []string{}
 	if existed {
 		var err error
 		if current, err = api.Members(ctx, c.ID); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
 	if !slices.Equal(current, b.Members) {
@@ -1088,31 +1119,60 @@ func (s *Syncer) reconcile(ctx context.Context, api API, c silo.Collection, b si
 			wanted[id] = true
 		}
 		have := map[string]bool{}
+		added, removed := 0, 0
 		for _, id := range current {
 			have[id] = true
 			if !wanted[id] {
 				if err := api.RemoveMember(ctx, c.ID, id); err != nil {
-					return false, err
+					return nil, err
 				}
+				removed++
 			}
 		}
 		for i, id := range b.Members {
 			if !have[id] {
 				if err := api.AddMember(ctx, c.ID, id, i); err != nil {
-					return false, err
+					return nil, err
 				}
+				added++
 			}
 		}
 		if err := api.OrderMembers(ctx, c.ID, b.Members); err != nil {
-			return false, err
+			return nil, err
 		}
-		changed = true
+		if existed {
+			switch {
+			case added > 0 || removed > 0:
+				changes = append(changes, memberChange(added, removed))
+			default:
+				changes = append(changes, "reordered")
+			}
+		}
 	}
 
 	if s.syncArtwork(ctx, api, c, b) {
-		changed = true
+		changes = append(changes, "artwork")
 	}
-	return changed, nil
+	return changes, nil
+}
+
+// memberChange says how many titles a collection gained and lost.
+func memberChange(added, removed int) string {
+	var parts []string
+	if added > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s added", added, plural(added, "title", "titles")))
+	}
+	if removed > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s removed", removed, plural(removed, "title", "titles")))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // artworkState remembers, per collection and kind, which box set image the

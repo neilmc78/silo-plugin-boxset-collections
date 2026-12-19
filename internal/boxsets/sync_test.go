@@ -310,6 +310,10 @@ func TestSyncCreatesUpdatesAndRemoves(t *testing.T) {
 	if api.bySlug("box-set-20") == nil || r.Created != 1 || r.Updated != 1 {
 		t.Fatalf("report %+v", r)
 	}
+	if text := statusText(r, nil, Config{}, false, time.Now(), time.Now(), "test"); !strings.Contains(text, "- updated Alien Collection: renamed from Alien, 1 title added (") ||
+		!strings.Contains(text, "- created Solo, 2 titles (") {
+		t.Fatalf("report does not name the changed collections:\n%s", text)
+	}
 	if len(api.uploads) != 2 {
 		t.Fatalf("artwork re-uploaded over existing art: %v", api.uploads)
 	}
@@ -321,6 +325,9 @@ func TestSyncCreatesUpdatesAndRemoves(t *testing.T) {
 	}
 	if api.bySlug("box-set-20") != nil || r.Removed != 1 || api.collections["mine"] == nil {
 		t.Fatalf("after removal: %+v report %+v", api.collections, r)
+	}
+	if len(r.Changes) != 1 || !strings.HasPrefix(r.Changes[0], "removed Solo (") {
+		t.Fatalf("changes %q", r.Changes)
 	}
 }
 
